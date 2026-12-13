@@ -450,7 +450,38 @@ static void analysis_class_print(RzCons *cons, RzAnalysis *analysis, const char 
 	}
 }
 
-static const char *show_analysis_classes(RzCore *core, TuiClassMode mode, int *idx, RzPVector /*<SdbKv *>*/ *classes, const char *class_name) {
+static size_t analysis_classes_count(RzPVector /*<SdbKv *>*/ *classes, const char *grep) {
+	size_t count = 0;
+	void **iter;
+	void *item;
+	rz_pvector_foreach (classes, iter) {
+		item = *iter;
+		if (!grep || rz_str_casestr(sdbkv_key(item), grep)) {
+			count++;
+		}
+	}
+	return count;
+}
+
+static int analysis_classes_find(RzPVector /*<SdbKv *>*/ *classes, const char *name, const char *grep) {
+	int index = 0;
+	void **iter;
+	void *item;
+	rz_pvector_foreach (classes, iter) {
+		item = *iter;
+		const char *class_name = sdbkv_key(item);
+		if (grep && !rz_str_casestr(class_name, grep)) {
+			continue;
+		}
+		if (name && !strcmp(class_name, name)) {
+			return index;
+		}
+		index++;
+	}
+	return -1;
+}
+
+static const char *show_analysis_classes(RzCore *core, TuiClassMode mode, int *idx, RzPVector /*<SdbKv *>*/ *classes, const char *class_name, const char *grep) {
 	bool show_color = rz_config_get_i(core->config, "scr.color");
 	int skip = *idx - 10;
 	const char *cur_class = NULL;
@@ -461,41 +492,43 @@ static const char *show_analysis_classes(RzCore *core, TuiClassMode mode, int *i
 		return class_name;
 	}
 
-	int i;
+	int i = 0;
 	void **iter;
-	rz_pvector_enumerate (classes, iter, i) {
+	rz_pvector_foreach (classes, iter) {
 		SdbKv *kv = *iter;
-		if (*idx > 10) {
-			skip--;
-			if (skip > 0) {
-				continue;
-			}
-		}
 		class_name = sdbkv_key(kv);
+		if (grep && !rz_str_casestr(class_name, grep)) {
+			continue;
+		}
+		int current_index = i++;
+		if (current_index < RZ_MAX(skip, 0)) {
+			continue;
+		}
 
 		if (show_color) {
 			const char *pointer = "- ";
 			const char *txt_clr = "";
 
-			if (i == *idx) {
+			if (current_index == *idx) {
 				pointer = Color_GREEN ">>";
 				txt_clr = Color_YELLOW;
-				cur_class = class_name;
 			}
 			rz_cons_printf(core->cons, "%s" Color_RESET " %02d"
 						   " %s%s\n" Color_RESET,
-				pointer, i, txt_clr, class_name);
+				pointer, current_index, txt_clr, class_name);
 		} else {
-			rz_cons_printf(core->cons, "%s %02d %s\n", (i == *idx) ? ">>" : "- ", i, class_name);
+			rz_cons_printf(core->cons, "%s %02d %s\n", (current_index == *idx) ? ">>" : "- ", current_index, class_name);
+		}
+		if (current_index == *idx) {
+			cur_class = class_name;
 		}
 	}
 
+	if (!cur_class) {
+		*idx = i ? i - 1 : 0;
+	}
 	return cur_class;
 }
-// TODO add other commands that Vbc has
-// Should the classes be refreshed after command execution with :
-// in case new class information would be added?
-// Add grep?
 RZ_IPI int rz_core_visual_analysis_classes(RzCore *core) {
 	int ch, index = 0;
 	char command[1024];
@@ -503,6 +536,8 @@ RZ_IPI int rz_core_visual_analysis_classes(RzCore *core) {
 	int oldcur = 0;
 	TuiClassMode mode = TUI_CLASS_MODE_NONE;
 	const char *class_name = "";
+	char *grep = NULL;
+	bool grepmode = false;
 	RzLine *line = core->cons->line;
 
 	if (rz_pvector_empty(classes)) {
@@ -512,49 +547,80 @@ RZ_IPI int rz_core_visual_analysis_classes(RzCore *core) {
 	for (;;) {
 		int cols;
 		rz_cons_clear00(core->cons);
+		if (grep) {
+			rz_cons_printf(core->cons, "%s: %s\n", grepmode ? "Search" : "Filter", grep);
+		}
 
-		class_name = show_analysis_classes(core, mode, &index, classes, class_name);
+		class_name = show_analysis_classes(core, mode, &index, classes, class_name, grep);
 
 		/* update terminal size */
 		(void)rz_cons_get_size(core->cons, &cols);
 		rz_cons_visual_flush(core->cons);
 		ch = rz_cons_readchar(core->cons);
 		if (ch == -1 || ch == 4) {
+			RZ_FREE(grep);
 			goto cleanup;
 		}
 
+		if (grepmode) {
+			switch (ch) {
+			case 27:
+				grepmode = false;
+				index = 0;
+				break;
+			case 127:
+				if (grep && *grep) {
+					grep[strlen(grep) - 1] = '\0';
+					index = 0;
+				} else {
+					RZ_FREE(grep);
+					grepmode = false;
+				}
+				break;
+			case ' ':
+			case '\r':
+			case '\n':
+				grepmode = false;
+				index = 0;
+				break;
+			default:
+				grep = grep ? rz_str_appendf(grep, "%c", ch) : rz_str_newf("%c", ch);
+				index = 0;
+				break;
+			}
+			continue;
+		}
+
 		ch = rz_cons_arrow_to_hjkl(core->cons, ch); // get ESC+char, return 'hjkl' char
+		size_t class_count = analysis_classes_count(classes, grep);
 		switch (ch) {
 		case 'C':
 			rz_config_toggle(core->config, "scr.color");
 			break;
 		case 'J':
 			index += 10;
-			if (index >= rz_pvector_len(classes)) {
-				index = rz_pvector_len(classes) - 1;
+			if ((size_t)index >= class_count) {
+				index = class_count ? class_count - 1 : 0;
 			}
 			break;
-		case 'j':
-			if (++index >= rz_pvector_len(classes)) {
-				index = 0;
+		case 'j': {
+			if (class_count) {
+				index = (index + 1) % class_count;
 			}
-			break;
-		case 'k':
-			if (--index < 0) {
-				index = rz_pvector_len(classes) - 1;
+		} break;
+		case 'k': {
+			if (class_count) {
+				index = index <= 0 ? class_count - 1 : index - 1;
 			}
-			break;
+		} break;
 		case 'K':
-			index -= 10;
-			if (index < 0) {
-				index = 0;
-			}
+			index = index >= 10 ? index - 10 : 0;
 			break;
 		case 'g':
 			index = 0;
 			break;
 		case 'G':
-			index = rz_pvector_len(classes) - 1;
+			index = class_count ? class_count - 1 : 0;
 			break;
 		case 'h':
 		case 127: // backspace
@@ -567,6 +633,12 @@ RZ_IPI int rz_core_visual_analysis_classes(RzCore *core) {
 			}
 			mode = TUI_CLASS_MODE_NONE;
 			index = oldcur;
+			break;
+		case '/':
+			mode = TUI_CLASS_MODE_NONE;
+			RZ_FREE(grep);
+			grepmode = true;
+			index = 0;
 			break;
 		case 'l':
 		case ' ':
@@ -582,12 +654,14 @@ RZ_IPI int rz_core_visual_analysis_classes(RzCore *core) {
 				" j/k   - down/up keys\n"
 				" h/b   - go back\n"
 				" g/G   - go first/last item\n"
+				" /     - filter class names\n"
 				" l/' ' - accept current selection\n"
 				" :     - enter command\n");
 			rz_cons_flush(core->cons);
 			rz_cons_any_key(core->cons, NULL);
 			break;
-		case ':':
+		case ':': {
+			char *previous_class = rz_str_dup(class_name);
 			rz_cons_show_cursor(core->cons, true);
 			rz_cons_set_raw(core->cons, 0);
 			command[0] = '\0';
@@ -604,10 +678,24 @@ RZ_IPI int rz_core_visual_analysis_classes(RzCore *core) {
 			}
 			// cons_gotoxy(0,0);
 			rz_cons_clear(core->cons);
-			break;
+			RzPVector *updated_classes = rz_analysis_class_get_all(core->analysis, true);
+			rz_pvector_free(classes);
+			classes = updated_classes;
+			mode = TUI_CLASS_MODE_NONE;
+			int updated_index = analysis_classes_find(classes, previous_class, grep);
+			size_t count = analysis_classes_count(classes, grep);
+			if (updated_index >= 0) {
+				index = updated_index;
+			} else if ((size_t)index >= count) {
+				index = count ? count - 1 : 0;
+			}
+			class_name = "";
+			free(previous_class);
+		} break;
 		}
 	}
 cleanup:
+	RZ_FREE(grep);
 	rz_pvector_free(classes);
 	return true;
 }
